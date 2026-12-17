@@ -5,9 +5,10 @@ _peekaboo() {
         use) words="lock login shell system all none" ;;
         set) case ${COMP_WORDS[2]} in
                 head-turn) words="lock login shell system all none" ;;
+                confirm) words="lock login shell all none" ;;
                 attention) words="on off" ;;
                 level) words="standard high maximum" ;;
-                *) words="head-turn attention level" ;;
+                *) words="head-turn confirm attention level" ;;
              esac ;;
         animation) words="on off studio" ;;
         enroll) words="--ir-only --camera" ;;

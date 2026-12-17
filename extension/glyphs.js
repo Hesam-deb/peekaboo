@@ -20,6 +20,10 @@ export const STYLES = [
     ['radar', 'Radar', 'A sweep that pins down where you are'],
     ['orbit', 'Orbit', 'Moons circling a planet that follows you'],
     ['ring', 'Ring', 'Minimal: only light on a ring of ticks'],
+    ['ghost', 'Ghost', 'Floats about, then jumps out to say boo'],
+    ['shutter', 'Shutter', 'A camera aperture that opens up for you'],
+    ['jelly', 'Jelly', 'A wobbly blob that leans your way'],
+    ['pixel', 'Pixel', 'A retro LED face, scanning line by line'],
 ];
 export const EFFECTS = [
     ['none', 'None'], ['ripple', 'Ripple'], ['glow', 'Glow'], ['confetti', 'Confetti'],
@@ -197,6 +201,23 @@ function mouth(cr, s, y, width, bend, color, alpha = 1) {
     cr.curveTo(cx - w / 2, y + bend, cx + w / 2, y + bend, cx + w, y);
     cr.stroke();
 }
+
+// A smooth closed curve through the points (Catmull-Rom).
+function loop(cr, pts) {
+    const n = pts.length, at = i => pts[(i + n) % n];
+    cr.newPath();
+    cr.moveTo(...pts[0]);
+    for (let i = 0; i < n; i++) {
+        const [p0, p1, p2, p3] = [at(i - 1), at(i), at(i + 1), at(i + 2)];
+        cr.curveTo(p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6,
+            p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6, p2[0], p2[1]);
+    }
+    cr.closePath();
+}
+
+// Pixel art for the Pixel style, on its 11 x 9 grid: [column, row], in drawing order.
+const PIXEL_CHECK = [[1, 4], [2, 5], [3, 6], [4, 5], [5, 4], [6, 3], [7, 2], [8, 1], [9, 0]];
+const PIXEL_CROSS = [0, 1, 2, 3, 4, 5, 6].flatMap(i => [[2 + i, 1 + i], [8 - i, 1 + i]]);
 
 const draw = {
     peekaboo(cr, s) {
@@ -583,6 +604,185 @@ const draw = {
         ticks(cr, s.color, level, 38, 56);
         if (s.state === 'ok')
             check(cr, s.color, smooth((s.t - 0.08) / 0.2));
+    },
+
+    ghost(cr, s) {
+        const ok = s.state === 'ok', fail = s.state === 'fail';
+        ticks(cr, s.color, ringLevel(s));
+        const ax = aimX(s), ay = aimY(s);
+        const float = s.motion ? 2.5 * Math.sin(s.life * 2.2) : 0;
+        const hop = ok ? -11 * Math.sin(Math.PI * clamp(s.t / 0.45)) : 0;
+        const sink = fail ? 9 * smooth(s.t / 0.4) : 0;
+        const fade = fail ? 1 - 0.5 * smooth(s.t / 0.5) : 1;
+        cr.save();
+        cr.translate(ax * 7, float + hop + sink + ay * 3);
+        cr.rotate(ax * 0.1 + (ok && s.motion ? 0.3 * Math.sin(s.t * 14) * Math.exp(-s.t * 4) : 0));
+        // A dome with a hem of scallops that ripple as it floats.
+        const w = 21, top = -25, hem = 17, waves = 4, phase = s.motion ? s.life * 6 : 0;
+        cr.newPath();
+        cr.moveTo(-w, hem);
+        cr.lineTo(-w, top + w);
+        cr.arc(0, top + w, w, Math.PI, TAU);
+        cr.lineTo(w, hem);
+        for (let i = 0; i < waves; i++) {
+            const x0 = w - 2 * w / waves * i, x1 = x0 - 2 * w / waves;
+            const dip = 5 + 2 * Math.sin(phase + i * 1.7);
+            cr.curveTo(x0 - 2, hem + dip, x1 + 2, hem + dip, x1, hem);
+        }
+        cr.closePath();
+        cr.setSourceRGBA(...s.color, 0.95 * fade);
+        cr.fill();
+        const ink = [0.07, 0.08, 0.1];
+        eyes(cr, s, 7.5, -7, 3.6, fail ? smooth(s.t / 0.25) : 0, ink);
+        if (ok) {
+            // Boo!
+            cr.save();
+            cr.translate(ax * 3, 5);
+            cr.scale(1, 1.3);
+            dot(cr, 0, 0, 4 * smooth(s.t / 0.15));
+            cr.restore();
+            cr.setSourceRGBA(...ink, 1);
+            cr.fill();
+        } else {
+            mouth(cr, s, 4, 4, fail ? -3 : 2.5, ink, fade);
+        }
+        cr.restore();
+    },
+
+    shutter(cr, s) {
+        const ok = s.state === 'ok', fail = s.state === 'fail', R = 37;
+        // How far the blades are open: breathing while it looks, wider once it sees you.
+        let open = 0.32 + 0.22 * s.seen + (s.motion ? 0.05 * Math.sin(s.life * 3) : 0);
+        if (s.turn && s.progress > 0.02 && !ok && !fail)
+            open = lerp(0.3, 0.8, s.progress);
+        if (ok)
+            open = lerp(open, 0.97, s.motion ? smooth(s.t / 0.3) : 1);
+        if (fail)
+            open = lerp(open, 0.03, smooth(s.t / 0.2));
+        const h = open * (R - 3), spin = open * 1.4, blades = 6;
+        const hole = Array.from({length: blades}, (_, i) => {
+            const a = spin + TAU * i / blades;
+            return [h * Math.cos(a), h * Math.sin(a)];
+        });
+        cr.save();
+        dot(cr, 0, 0, R);
+        cr.clip();
+        // The blades: the disc with the hole left out.
+        cr.setFillRule(Cairo.FillRule.EVEN_ODD);
+        dot(cr, 0, 0, R);
+        cr.moveTo(...hole[0]);
+        hole.slice(1).forEach(p => cr.lineTo(...p));
+        cr.closePath();
+        cr.setSourceRGBA(...s.color, 0.85);
+        cr.fill();
+        cr.setFillRule(Cairo.FillRule.WINDING);
+        // Each blade edge runs on from a corner of the hole to the rim.
+        cr.setLineWidth(1.3);
+        cr.setSourceRGBA(0.07, 0.08, 0.1, 0.55);
+        hole.forEach((p, i) => {
+            const q = hole[(i + 1) % blades];
+            cr.moveTo(...p);
+            cr.lineTo(p[0] + (q[0] - p[0]) * 9, p[1] + (q[1] - p[1]) * 9);
+        });
+        cr.stroke();
+        cr.restore();
+        // Behind the lens, a glint that watches you.
+        if (!ok && !fail && h > 6) {
+            cr.setSourceRGBA(...s.color, 0.9);
+            dot(cr, aimX(s) * h * 0.45, aimY(s) * h * 0.45, Math.min(3.2, h * 0.25) * lids(s));
+            cr.fill();
+        }
+        cr.setLineWidth(3);
+        cr.setSourceRGBA(...s.color, 1);
+        dot(cr, 0, 0, R + 3.5);
+        cr.stroke();
+        if (ok)
+            check(cr, s.color, smooth((s.t - 0.18) / 0.2), 0.9);
+    },
+
+    jelly(cr, s) {
+        const ok = s.state === 'ok', fail = s.state === 'fail';
+        ticks(cr, s.color, ringLevel(s));
+        const ax = aimX(s), ay = aimY(s), life = s.motion ? s.life : 0;
+        const bounce = ok && s.motion ? Math.sin(s.t * 13) * Math.exp(-s.t * 3.5) : 0;
+        const melt = fail ? smooth(s.t / 0.45) : 0;
+        cr.save();
+        cr.translate(ax * 6, ay * 3 + 10 * melt - (ok ? 8 * Math.sin(Math.PI * clamp(s.t / 0.4)) : 0));
+        cr.scale((1 - 0.16 * bounce) * (1 + 0.35 * melt), (1 + 0.2 * bounce) * (1 - 0.45 * melt));
+        const pts = [];
+        for (let i = 0; i < 12; i++) {
+            const a = TAU * i / 12;
+            // Wobbles, and bulges towards where you are.
+            const r = 25 * (1 + 0.05 * Math.sin(3 * a + life * 3) + 0.035 * Math.sin(5 * a - life * 2) +
+                0.1 * Math.cos(a) * ax);
+            pts.push([r * Math.cos(a), r * Math.sin(a) * 0.92]);
+        }
+        loop(cr, pts);
+        cr.setSourceRGBA(...s.color, 0.95);
+        cr.fill();
+        // A shine on top.
+        cr.setSourceRGBA(1, 1, 1, 0.35);
+        cr.save();
+        cr.translate(-9 + ax * 2, -13);
+        cr.rotate(-0.5);
+        cr.scale(1.6, 0.8);
+        dot(cr, 0, 0, 3.4);
+        cr.restore();
+        cr.fill();
+        const ink = [0.07, 0.08, 0.1];
+        eyes(cr, s, 7.5, -3, 3.3, fail ? melt : 0, ink);
+        mouth(cr, s, 6, ok ? 7 : 4.5, ok ? 7 : lerp(3, -3, melt), ink);
+        cr.restore();
+    },
+
+    pixel(cr, s) {
+        const ok = s.state === 'ok', fail = s.state === 'fail';
+        const cols = 11, rows = 9, pitch = 6, size = 4.6;
+        const x0 = -pitch * cols / 2 + (pitch - size) / 2, y0 = -pitch * rows / 2 + (pitch - size) / 2;
+        const lit = new Map();
+        const on = (c, r, v = 1) => lit.set(`${c},${r}`, Math.max(lit.get(`${c},${r}`) ?? 0, v));
+        if (ok) {
+            // A flash, then the check draws itself.
+            const flash = 1 - smooth(s.t / 0.18);
+            for (let c = 0; c < cols; c++)
+                for (let r = 0; r < rows; r++)
+                    on(c, r, 0.6 * flash);
+            PIXEL_CHECK.slice(0, Math.ceil(PIXEL_CHECK.length * clamp((s.t - 0.1) / 0.3)))
+                .forEach(([c, r]) => on(c, r));
+        } else if (fail) {
+            const glitch = s.motion && s.t < 0.5 ? rand(Math.floor(s.t * 24)) : 1;
+            PIXEL_CROSS.forEach(([c, r]) => on(c, r, 0.4 + 0.6 * glitch));
+        } else {
+            // Eyes step with your gaze and blink with you; a line scans down.
+            const dx = Math.round(aimX(s) * 1.4), dy = Math.round(aimY(s));
+            for (const c of [3, 7]) {
+                on(c + dx, 3 + dy);
+                if (lids(s) > 0.45)
+                    on(c + dx, 2 + dy);
+            }
+            [[3, 6], [4, 7], [5, 7], [6, 7], [7, 6]].forEach(([c, r]) => on(c + dx, r + dy));
+            if (s.motion) {
+                const scan = (s.life * 5) % (rows + 3);
+                for (let c = 0; c < cols; c++)
+                    for (let r = 0; r < rows; r++)
+                        on(c, r, 0.45 * Math.exp(-((r - scan) ** 2)));
+            }
+            if (s.turn && s.progress > 0.02) {
+                for (let c = 0; c < Math.round(cols * s.progress); c++)
+                    on(c, rows - 1);
+            }
+        }
+        for (let c = 0; c < cols; c++) {
+            for (let r = 0; r < rows; r++) {
+                cr.setSourceRGBA(...s.color, 0.1 + 0.9 * (lit.get(`${c},${r}`) ?? 0));
+                rounded(cr, x0 + c * pitch, y0 + r * pitch, size, size, 1.2);
+                cr.fill();
+            }
+        }
+        cr.setLineWidth(2.4);
+        cr.setSourceRGBA(...s.color, 0.7);
+        rounded(cr, -pitch * cols / 2 - 4, -pitch * rows / 2 - 4, pitch * cols + 8, pitch * rows + 8, 6);
+        cr.stroke();
     },
 };
 

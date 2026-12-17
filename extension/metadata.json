@@ -6,5 +6,5 @@
   "session-modes": ["user", "unlock-dialog"],
   "settings-schema": "org.gnome.shell.extensions.peekaboo",
   "url": "https://github.com/Hesam-deb/peekaboo",
-  "version-name": "1.1.0"
+  "version-name": "1.2.0"
 }

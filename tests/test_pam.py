@@ -109,8 +109,9 @@ class Pam(unittest.TestCase):
 
     # ---- typing the password while the camera looks
 
-    def terminal(self, keys, service="sudo", until=b"look", signal_exit=False):
-        """Run a login on its own terminal, type `keys` once the prompt shows.
+    def terminal(self, keys, service="sudo", until=b"look", signal_exit=False, wait=0.1):
+        """Run a login on its own terminal, type `keys` once the prompt shows (a list:
+        with pauses in between).
 
         Returns (output, exit status, terminal echoes afterwards, unread input)."""
         pid, master = pty.fork()
@@ -128,8 +129,9 @@ class Pam(unittest.TestCase):
                 out += os.read(master, 4096)
             if until in out and not typed:
                 typed = True
-                time.sleep(0.1)
-                os.write(master, keys)
+                for chunk in keys if isinstance(keys, list) else [keys]:
+                    time.sleep(wait)
+                    os.write(master, chunk)
             done, status = os.waitpid(pid, os.WNOHANG)
             if done:
                 break
@@ -181,12 +183,84 @@ class Pam(unittest.TestCase):
         out, *_ = self.terminal(b"\n")
         self.assertIn("PROMPT", out)
 
-    def test_half_a_password_does_not_leak(self):
+    def test_first_key_stops_the_camera(self):
+        # The face would match after 0.6 s; typing started before that.
         self.serve(self.slow(end=b"OK {}\n", delay=0.6))
-        out, _, echo, left = self.terminal(b"secr")
+        out, _, echo, left = self.terminal([b"secr", b"et\n"], wait=0.4)
+        self.assertTrue(self.hung_up)
         self.assertIn("AUTH yes", out)
+        self.assertEqual(self.requests, ["auth", "note_password"])     # by password
         self.assertEqual((echo, left), (True, b""))
         self.assertNotIn("secr", out)
+
+    def test_typed_unicode_is_erased_whole(self):
+        self.serve(self.slow())
+        self.assertIn("AUTH yes", self.terminal("secretä\x7f\n".encode())[0])
+
+    # ---- confirming a match with Enter
+
+    def confirm(self, c):
+        c.sendall(b"MATCH Press Enter to continue\n")
+        c.settimeout(1.5)
+        try:
+            self.confirmed = c.recv(64)
+        except OSError:
+            self.confirmed = None
+        if self.confirmed == b"CONFIRM\n":
+            c.sendall(b"OK {}\n")
+        elif self.confirmed is None:
+            c.sendall(b"FAIL timeout Timed out\n")
+
+    def test_enter_confirms_in_the_terminal(self):
+        self.serve(self.confirm)
+        out, _, echo, left = self.terminal(b"\n", until=b"Press Enter", wait=0.5)
+        self.assertIn("Press Enter to continue, or type your password", out)
+        self.assertEqual(self.confirmed, b"CONFIRM\n")
+        self.assertIn("AUTH yes", out)
+        self.assertNotIn("PROMPT", out)
+        self.assertEqual(self.requests, ["auth"])
+        self.assertEqual((echo, left), (True, b""))
+
+    def test_password_instead_of_enter(self):
+        self.serve(self.confirm)
+        out, *_ = self.terminal(b"secret\n", until=b"Press Enter", wait=0.5)
+        self.assertEqual(self.confirmed, b"")                  # hung up
+        self.assertIn("AUTH yes", out)
+        self.assertEqual(self.requests, ["auth", "note_password"])
+
+    def test_enter_from_before_the_question_does_not_confirm(self):
+        self.serve(self.confirm)
+        out, *_ = self.terminal(b"\n", until=b"Press Enter", wait=0)
+        self.assertIsNone(self.confirmed)
+        self.assertIn("PROMPT", out)
+
+    def test_enter_confirms_in_a_dialog(self):
+        (self.dir / "gdm-password").write_text((self.dir / "sudo").read_text())
+        self.serve(self.confirm)
+        out = self.login("", service="gdm-password", env={"HARNESS_DELAY_MS": "400"})
+        self.assertIn("PROMPT Press Enter to continue", out)
+        self.assertEqual(self.confirmed, b"CONFIRM\n")
+        self.assertIn("AUTH yes", out)
+
+    def test_password_typed_into_the_dialog(self):
+        (self.dir / "gdm-password").write_text((self.dir / "sudo").read_text())
+        self.serve(self.confirm)
+        out = self.login("secret", service="gdm-password")
+        self.assertEqual(out.count("PROMPT"), 1)               # pam_unix asks no more
+        self.assertIn("AUTH yes", out)
+        self.assertEqual(self.requests, ["auth", "note_password"])
+
+    def test_instant_answers_never_confirm(self):
+        (self.dir / "gdm-password").write_text((self.dir / "sudo").read_text())
+        self.serve(self.confirm)
+        out = self.login("", service="gdm-password")
+        self.assertNotEqual(self.confirmed, b"CONFIRM\n")
+        self.assertIn("AUTH no", out)
+
+    def test_ok_before_enter_is_not_believed(self):
+        self.serve(b"MATCH Press Enter\nOK {}\n")
+        out, *_ = self.terminal(b"", until=b"Press Enter")
+        self.assertNotIn("AUTH yes", out)
 
     def test_ctrl_c(self):
         self.serve(self.slow())

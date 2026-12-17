@@ -2,7 +2,8 @@
 //
 // Deliberately passive: it watches a status file written by peekabood and draws in
 // its own non-reactive actor. No dialog is patched or touched, so nothing here can
-// get between the user and a password prompt.
+// get between the user and a password prompt. It only talks to peekabood: to keep
+// it running while the screen is locked, and to stop a scan once the user types.
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -16,9 +17,10 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {BLEED, Gaze, optionsFrom, paint} from './glyphs.js';
 
 const STATUS_DIR = '/run/peekaboo';
+const SOCKET = `${STATUS_DIR}/peekaboo.sock`;
 const STALE_US = 10 * 1000 * 1000;
 const WATCHDOG_MS = 15 * 1000;       // peekabood never scans longer than this
-const LINGER_MS = {ok: 1100, fail: 1900};
+const LINGER_MS = {ok: 1100, fail: 1900, confirm: 65 * 1000};
 const now = () => GLib.get_monotonic_time() / 1e6;
 
 const Figure = GObject.registerClass(
@@ -64,11 +66,13 @@ class PeekabooFigure extends St.DrawingArea {
             const [w, h] = this.get_surface_size();
             const time = now(), {speed, follow} = this._options;
             this._gaze.step(time, follow);
+            // Waiting for Enter: the end of the "found you" pose, held still.
+            const waiting = this._scene.state === 'confirm';
             paint(cr, w, h, Math.min(w, h) * this._fraction, {
-                ...this._scene,
+                ...this._scene, state: waiting ? 'ok' : this._scene.state,
                 t: (time - this._since) * speed, life: (time - this._born) * speed,
                 look: this._gaze.value, seen: this._gaze.seen, progress: this._gaze.progress,
-                motion: this._timeline !== null, options: this._options,
+                motion: this._timeline !== null && !waiting, options: this._options,
             });
         } catch (e) {
             this.stop();
@@ -151,6 +155,9 @@ export default class PeekabooExtension extends Extension {
         this._where = null;
         this._timeout = 0;
         this._lastSeen = 0;
+        this._status = null;
+        this._cancelSent = false;
+        this._hold = null;
         this._settings = this.getSettings();
         this._interface = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
         this._cancellable = new Gio.Cancellable();
@@ -163,9 +170,15 @@ export default class PeekabooExtension extends Extension {
         } catch (e) {
             console.error(`Peekaboo: ${e}`);
         }
+        Main.sessionMode.connectObject('updated', () => this._lockChanged(), this);
+        global.stage.connectObject('captured-event', (_stage, event) => this._onEvent(event), this);
+        this._lockChanged();
     }
 
     disable() {
+        Main.sessionMode.disconnectObject(this);
+        global.stage.disconnectObject(this);
+        this._release();
         this._monitor?.cancel();
         this._monitor = null;
         this._cancellable?.cancel();
@@ -208,10 +221,13 @@ export default class PeekabooExtension extends Extension {
         if (!this._settings || !(status.time > this._lastSeen) || !(age < STALE_US))
             return;
         this._lastSeen = status.time;
+        this._status = status;
+        if (status.state !== 'scanning')
+            this._cancelSent = false;
         const locked = Main.sessionMode.isLocked;
         const wanted = ['lock', 'system', 'shell'].includes(status.use) &&
             (status.use === 'lock') === locked && this._settings.get_boolean(`on-${status.use}`);
-        if (!wanted || !['scanning', 'ok', 'fail'].includes(status.state)) {
+        if (!wanted || !['scanning', 'confirm', 'ok', 'fail'].includes(status.state)) {
             this._dismiss();
             return;
         }
@@ -233,6 +249,54 @@ export default class PeekabooExtension extends Extension {
         where.set_child_above_sibling(this._indicator, null);
         this._indicator.update(status);
         this._after(LINGER_MS[status.state] ?? WATCHDOG_MS, () => this._dismiss());
+    }
+
+    // A cold start of peekabood takes seconds; held while locked, unlocking skips it.
+    _lockChanged() {
+        if (!Main.sessionMode.isLocked)
+            this._release();
+        else if (!this._hold)
+            this._hold = this._send({op: 'hold'}, true);
+    }
+
+    _release() {
+        this._hold?.cancellable.cancel();
+        this._hold?.connection?.close(null);
+        this._hold = null;
+    }
+
+    // Typing on the lock screen means the password: the scan would only hold it up.
+    // GNOME keeps the typed text, and takes Enter once PAM asks for the password.
+    _onEvent(event) {
+        const status = this._status;
+        if (event.type() === Clutter.EventType.KEY_PRESS && !this._cancelSent &&
+            status?.state === 'scanning' && status.use === 'lock' && Main.sessionMode.isLocked &&
+            (GLib.unichar_isgraph(event.get_key_unicode()) ||
+             event.get_key_symbol() === Clutter.KEY_BackSpace)) {
+            this._cancelSent = true;
+            this._send({op: 'cancel'});
+        }
+        return Clutter.EVENT_PROPAGATE;
+    }
+
+    _send(request, keep = false) {
+        const handle = {cancellable: new Gio.Cancellable(), connection: null};
+        new Gio.SocketClient().connect_async(Gio.UnixSocketAddress.new(SOCKET),
+            handle.cancellable, (client, result) => {
+                try {
+                    const connection = client.connect_finish(result);
+                    connection.get_output_stream().write_all(
+                        new TextEncoder().encode(`${JSON.stringify(request)}\n`), null);
+                    if (keep && !handle.cancellable.is_cancelled())
+                        handle.connection = connection;
+                    else
+                        connection.close(null);
+                } catch (e) {
+                    if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                        console.warn(`Peekaboo: ${e.message}`);
+                }
+            });
+        return handle;
     }
 
     _after(ms, callback) {

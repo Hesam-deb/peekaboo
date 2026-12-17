@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import __version__, config
 from .client import DaemonError, Request, call
-from .config import LEVELS, USES
+from .config import CONFIRMABLE, LEVELS, USES
 
 
 def default_user() -> str | None:
@@ -33,6 +33,7 @@ def status(args) -> None:
     print(f"  colour     {s['color']['name'] if s['color'] else 'none'}")
     print(f"  used for   {', '.join(on) or 'nothing'}")
     print(f"  head turn  {', '.join(settings['gesture']) or 'never'}")
+    print(f"  confirm    {', '.join(settings['confirm']) or 'never'}")
     print(f"  attention  {'required' if settings['attention'] else 'off'}"
           f"   level {settings['level']}")
     print(f"  state      {s['blocked'] or 'ready'}  "
@@ -104,11 +105,11 @@ def change(args, **settings) -> dict:
     return json.loads(call("settings", user=args.user, set=settings))
 
 
-def pick(what: list[str]) -> list[str]:
+def pick(what: list[str], among=tuple(USES)) -> list[str]:
     if what in (["all"], ["none"]):
-        return list(USES) if what == ["all"] else []
-    if not set(what) <= set(USES):
-        raise SystemExit(f"choose from: {', '.join(USES)}, or all, or none")
+        return list(among) if what == ["all"] else []
+    if not set(what) <= set(among):
+        raise SystemExit(f"choose from: {', '.join(among)}, or all, or none")
     return what
 
 
@@ -128,6 +129,8 @@ def set_option(args) -> None:
     name, value = args.option, args.value
     if name == "head-turn":
         change(args, gesture=pick(value))
+    elif name == "confirm":
+        change(args, confirm=pick(value, CONFIRMABLE))
     elif name == "attention":
         if value not in (["on"], ["off"]):
             raise SystemExit("on or off")
@@ -298,9 +301,10 @@ def main() -> None:
                             "system. Also: all, none. With nothing listed, show the choice.")
     p.add_argument("what", nargs="*", metavar="USE")
     p = command("set", set_option, "change a security setting",
-                description="set head-turn USE...|all|none, set attention on|off, "
+                description="set head-turn USE...|all|none, "
+                            "set confirm lock|login|shell|all|none, set attention on|off, "
                             "set level standard|high|maximum")
-    p.add_argument("option", choices=["head-turn", "attention", "level"])
+    p.add_argument("option", choices=["head-turn", "confirm", "attention", "level"])
     p.add_argument("value", nargs="+")
     p = command("cameras", cameras, "list cameras and how they were recognised")
     p.add_argument("--probe", action="store_true", help="look through each one")

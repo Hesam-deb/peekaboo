@@ -2,10 +2,12 @@
 
 Protocol: the client sends one JSON line, the daemon answers with lines of
 "KIND payload". A request ends with OK or FAIL. Hanging up cancels it.
+A match that waits for Enter sends MATCH first; the client then sends CONFIRM.
 """
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import json
 import logging
@@ -52,6 +54,8 @@ class Client:
         self.pid, self.uid, self.gid = struct.unpack(
             "3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         self.gone = False
+        self.inbox = b""        # what the client sent after its request
+        self.uid_scanned: int | None = None
         self._lock = threading.Lock()
 
     def read_request(self) -> dict:
@@ -79,10 +83,17 @@ class Client:
     def cancelled(self) -> bool:
         if not self.gone and select.select([self.sock], [], [], 0)[0]:
             try:
-                self.gone = not self.sock.recv(64)
+                data = self.sock.recv(64)
             except OSError:
-                self.gone = True
+                data = b""
+            self.inbox = (self.inbox + data)[-64:]
+            self.gone |= not data
         return self.gone
+
+    def cancel(self) -> None:
+        """Ends the request as if the client had hung up: nothing more is sent."""
+        with self._lock:
+            self.gone = True
 
 
 class Status:
@@ -104,7 +115,8 @@ class Status:
         if self.use is None or new == self.state:
             return
         self.state = new
-        tmp = self.path.with_suffix(".state.tmp")
+        # One per thread: two requests at once would rename each other's file away.
+        tmp = self.path.with_name(f"{self.path.name}.{threading.get_ident()}.tmp")
         try:
             with open(tmp, "w") as f:
                 os.fchmod(f.fileno(), 0o644)
@@ -127,6 +139,8 @@ class Daemon:
         self.store_lock = threading.Lock()
         self.password_only: set[int] = set()   # uids with a polkit prompt of ours open
         self.active = 0
+        self.scans: set[Client] = set()       # running auth requests, to cancel
+        self.holds: set[int] = set()          # uids keeping the daemon up
         self.last_used = time.monotonic()
         self._count = threading.Lock()
         self._vision: Vision | None = None
@@ -306,8 +320,45 @@ class Daemon:
         if reason:
             log.warning("refused %s for %s: %s", service, account.pw_name, reason)
             raise Refuse("denied", "Peekaboo only works at the laptop")
-        self._scan(client, account, service, use,
-                   gesture=use in self.settings.get(uid)["gesture"], real=True)
+        settings = self.settings.get(uid)
+        client.uid_scanned = uid
+        with self._count:
+            self.scans.add(client)
+        try:
+            self._scan(client, account, service, use, gesture=use in settings["gesture"],
+                       real=True, confirm=use in settings["confirm"])
+        finally:
+            with self._count:
+                self.scans.discard(client)
+
+    def op_cancel(self, client: Client, request: dict) -> None:
+        """Stop the user's running scans: they are typing the password instead."""
+        uid = self.target(client, request).pw_uid
+        with self._count:
+            stopped = [c for c in self.scans if c.uid_scanned == uid]
+        for scan in stopped:
+            scan.cancel()
+        if stopped:
+            log.info("scan cancelled for uid %d: typing the password", uid)
+        client.send("OK", str(len(stopped)))
+
+    def op_hold(self, client: Client, request: dict) -> None:
+        """Keep the daemon running until the client hangs up. The shell holds it while
+        the screen is locked, so the unlock does not wait for a cold start."""
+        uid = self.target(client, request).pw_uid
+        with self._count:
+            if uid in self.holds:
+                raise Refuse("busy", "Already held")
+            self.holds.add(uid)
+        try:
+            client.send("OK")
+            client.sock.settimeout(None)
+            with contextlib.suppress(OSError):
+                while client.sock.recv(64):
+                    pass
+        finally:
+            with self._count:
+                self.holds.discard(uid)
 
     def effective_uses(self, uid: int) -> set[str]:
         return set(self.settings.get(uid)["uses"]) & set(self.cfg.uses)
@@ -353,7 +404,7 @@ class Daemon:
         client.send("OK")
 
     def _scan(self, client: Client, account, service: str, use: str | None, *,
-              gesture: bool, real: bool) -> None:
+              gesture: bool, real: bool, confirm: bool = False) -> None:
         uid = account.pw_uid
         faces = self.store.load(uid)
         if not faces:
@@ -376,6 +427,10 @@ class Daemon:
                 status.set(look=data, progress=progress)
                 if not real:
                     client.send("LOOK", json.dumps({**data, "progress": progress}))
+            elif kind == "confirm":
+                status.set("confirm", look=None, text="Press Enter to unlock"
+                           if use in ("lock", "login") else "Press Enter to continue")
+                client.send("MATCH")
             elif kind == "hint":
                 status.set(text=data["text"])
                 if talk:
@@ -386,7 +441,9 @@ class Daemon:
         status.set("scanning", text="Turn your head slightly" if gesture else "", turn=gesture)
         try:
             result = self._look(client, uid, faces, gesture=gesture, real=real,
-                                notify=notify, talk=talk)
+                                notify=notify, talk=talk, confirm=confirm)
+            if client.cancelled():      # a match that came after the cancel
+                raise engine.Aborted
         except BaseException:
             status.set("idle", text="", look=None)
             raise
@@ -417,7 +474,7 @@ class Daemon:
                 self.store.adapt(uid, result.face["id"], result.embedding)
 
     def _look(self, client: Client, uid: int, faces: list[dict], *, gesture: bool, real: bool,
-              notify, talk: bool) -> engine.Result:
+              notify, talk: bool, confirm: bool = False) -> engine.Result:
         settings = self.settings.get(uid)
         params = dataclasses.replace(
             self.cfg, require_attention=settings["attention"],
@@ -435,10 +492,16 @@ class Daemon:
                                 + (" and turn your head slightly" if gesture else ""))
                 # If enrolled with a strobing emitter, never accept a plain image:
                 # flooding the sensor with IR must not downgrade the check.
+                stream = camera.observations(allow_unstrobed=not gallery.strobed)
                 result = engine.authenticate(
-                    camera.observations(allow_unstrobed=not gallery.strobed), self.vision,
-                    gallery, params, gesture=gesture, notify=notify,
+                    stream, self.vision, gallery, params, gesture=gesture, notify=notify,
                     cancelled=client.cancelled)
+                if result.ok and confirm:
+                    notify("confirm", {})
+                    code = engine.confirm(
+                        stream, self.vision, gallery, params, cancelled=client.cancelled,
+                        confirmed=lambda: b"CONFIRM\n" in client.inbox)
+                    result = dataclasses.replace(result, code=code)
             if real:
                 if result.ok:
                     self.policy.note_success(uid)

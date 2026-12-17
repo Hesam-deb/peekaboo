@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import tempfile
 import time
 import threading
@@ -13,7 +14,7 @@ from peekaboo import engine
 from peekaboo.camera import Observation, Strober
 from peekaboo.config import Config
 from peekaboo.engine import Enrolment, authenticate
-from peekaboo.daemon import Daemon, Refuse, Status
+from peekaboo.daemon import Client, Daemon, Refuse, Status
 from peekaboo.policy import History, Policy, Settings, use_of
 from peekaboo.store import Gallery, Store, StoreError
 from peekaboo.vision import MODEL_ID, Face, pose_of
@@ -142,6 +143,38 @@ class Authenticate(unittest.TestCase):
         with self.assertRaises(engine.Aborted):
             authenticate([None], FakeVision([]), gallery(), Config(), gesture=False,
                          cancelled=lambda: True)
+
+
+class Confirm(unittest.TestCase):
+    """After a match: Enter counts only while the same face is still there."""
+
+    def run_(self, faces, enter_at):
+        frames = iter(range(1000))
+        n = {"frame": 0}
+
+        def confirmed():
+            n["frame"] = next(frames)
+            return n["frame"] >= enter_at
+        obs = (Observation(IMG, IMG, True, 0.0) for _ in faces)
+        return engine.confirm(obs, FakeVision(faces), gallery(), Config(), confirmed=confirmed,
+                              clock=Clock())
+
+    def test_enter_while_looking(self):
+        self.assertEqual(self.run_([face()] * 20, enter_at=5), "ok")
+
+    def test_walked_away(self):
+        self.assertEqual(self.run_([face()] * 2 + [None] * 30, enter_at=25), "gone")
+
+    def test_someone_else_pressed_enter(self):
+        self.assertEqual(self.run_([face()] * 2 + [face(0.2)] * 30, enter_at=25), "gone")
+
+    def test_nobody_pressed_enter(self):
+        self.assertEqual(self.run_([face()] * 200, enter_at=10 ** 6), "timeout")
+
+    def test_cancel(self):
+        with self.assertRaises(engine.Aborted):
+            engine.confirm([None], FakeVision([]), gallery(), Config(), confirmed=lambda: False,
+                           cancelled=lambda: True)
 
 
 class Strobe(unittest.TestCase):
@@ -540,6 +573,8 @@ class Uses(unittest.TestCase):
         self.assertFalse(self.needs_password(attention=True))
         self.assertFalse(self.needs_password(level="maximum"))
         self.assertTrue(self.needs_password(level="high"))
+        self.assertFalse(self.needs_password(confirm=["lock", "login", "shell"]))
+        self.assertTrue(self.needs_password(confirm=["shell"]))
 
     def test_tightening_one_thing_does_not_hide_loosening_another(self):
         self.assertTrue(self.needs_password(uses=[], attention=False))
@@ -563,7 +598,8 @@ class Uses(unittest.TestCase):
     def test_bad_requests(self):
         for bad in (None, [], "lock", {"uses": "lock"}, {"uses": ["everything"]}, {"uses": [1]},
                     {"uses": [["lock"]]}, {"uses": {"lock": 1}}, {"attention": 1},
-                    {"level": "none"}, {"level": ["high"]}, {"threshold": 0.1}):
+                    {"level": "none"}, {"level": ["high"]}, {"threshold": 0.1},
+                    {"confirm": ["system"]}, {"confirm": "lock"}):
             with self.assertRaises(Refuse, msg=bad):
                 self.daemon.op_settings(mock.Mock(), {"set": bad})
 
@@ -576,6 +612,7 @@ class Uses(unittest.TestCase):
         (self.dir / "1.json").write_text('{"uses": ["lock"]}')
         self.assertEqual(self.get()["uses"], ["lock"])
         self.assertEqual(self.get()["gesture"], ["shell", "system"])
+        self.assertEqual(self.get()["confirm"], ["lock", "login"])
 
     def test_administrator_cap(self):
         self.daemon.cfg.uses = ["lock"]
@@ -632,6 +669,19 @@ class LockStatus(unittest.TestCase):
         self.assertLess(abs(data["time"] - time.monotonic_ns() // 1000), 5e6)
         self.assertEqual([p.name for p in self.dir.iterdir()], ["7.state"])
 
+    def test_two_requests_writing_at_once(self):
+        def write(n):
+            s = Status(7, "lock")
+            for i in range(200):
+                s.set("scanning", progress=i / 200 + n)
+        with self.assertNoLogs("peekabood", "WARNING"):
+            threads = [threading.Thread(target=write, args=(n,)) for n in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual([p.name for p in self.dir.iterdir()], ["7.state"])
+
     def test_readable_by_the_shell_despite_the_umask(self):
         old = os.umask(0o077)
         self.addCleanup(os.umask, old)
@@ -655,10 +705,11 @@ class LockStatus(unittest.TestCase):
                 self.assertLogs("peekabood", "WARNING"):
             Status(7, "lock").set("ok")
 
-    def auth(self, look, service="gdm-password"):
+    def auth(self, look, service="gdm-password", confirm=None, client=None):
         """Run a real request up to the camera; returns what the client was sent, with
         the animation state at that moment."""
-        d = Daemon.__new__(Daemon)
+        d = self.daemon = Daemon.__new__(Daemon)
+        d.scans, d._count = set(), threading.Lock()
         d.cfg, d.store, d.policy, d.logind = Config(adaptive=False), mock.Mock(), mock.Mock(), \
             mock.Mock()
         d.settings, d.password_only, d.history = Settings(self.dir, d.cfg), set(), mock.Mock()
@@ -668,13 +719,16 @@ class LockStatus(unittest.TestCase):
         d._vision, d._vision_lock, d.camera_lock = mock.Mock(), threading.Lock(), threading.Lock()
         d.open_ir = mock.MagicMock()
         d.target = lambda *_: mock.Mock(pw_uid=7, pw_name="me")
-        client, sent = mock.Mock(uid=0), []
+        client, sent = client or mock.Mock(uid=0, inbox=b""), []
+        client.cancelled.return_value = False
         client.send.side_effect = lambda kind, *a: sent.append((kind, self.read()["state"]))
         info = mock.Mock(external=False)
+        confirm = confirm or mock.Mock(return_value="ok")
         with mock.patch("peekaboo.daemon.lid_closed", return_value=False), \
                 mock.patch("peekaboo.daemon.discover", return_value=[]), \
                 mock.patch("peekaboo.daemon.pick_ir", return_value=info), \
-                mock.patch("peekaboo.daemon.engine.authenticate", look):
+                mock.patch("peekaboo.daemon.engine.authenticate", look), \
+                mock.patch("peekaboo.daemon.engine.confirm", confirm):
             try:
                 d.op_auth(client, {"service": service})
             except (Refuse, engine.Aborted, RuntimeError):
@@ -690,12 +744,13 @@ class LockStatus(unittest.TestCase):
         return engine.Result("ok", .9, {"id": 1, "label": "Me"}, ME, .5)
 
     def test_success_shows_before_the_screen_unlocks(self):
-        self.assertEqual(self.auth(self.success), [("OK", "ok")])
+        self.assertEqual(self.auth(self.success, "sudo")[-1], ("OK", "ok"))
+        self.assertEqual(self.auth(self.success)[-1], ("OK", "ok"))
         self.history.add.assert_called_once()
 
     def test_no_messages_on_the_lock_screen(self):
         # GNOME delays the unlock by two seconds for each one.
-        self.assertEqual([k for k, _ in self.auth(self.success)], ["OK"])
+        self.assertEqual([k for k, _ in self.auth(self.success)], ["MATCH", "OK"])
 
     def test_messages_in_the_terminal(self):
         self.assertEqual([k for k, _ in self.auth(self.success, "sudo")], ["INFO", "INFO", "OK"])
@@ -718,12 +773,71 @@ class LockStatus(unittest.TestCase):
                          (.4, "system", True))
         self.assertIsNone(self.read()["look"])       # nothing left behind afterwards
 
+    def test_lock_screen_waits_for_enter(self):
+        confirm = mock.Mock(return_value="ok")
+        client = mock.Mock(uid=0, inbox=b"")
+        self.assertEqual(self.auth(self.success, confirm=confirm, client=client),
+                         [("MATCH", "confirm"), ("OK", "ok")])
+        self.assertEqual(self.read()["state"], "ok")
+        confirmed = confirm.call_args.kwargs["confirmed"]
+        self.assertFalse(confirmed())
+        client.inbox = b"CONFIRM\n"
+        self.assertTrue(confirmed())
+
+    def test_walking_away_before_enter(self):
+        sent = self.auth(self.success, confirm=mock.Mock(return_value="gone"))
+        self.assertEqual(sent, [("MATCH", "confirm")])       # FAIL follows from handle()
+        self.assertEqual(self.read()["state"], "fail")
+        self.assertEqual(self.history.add.call_args.kwargs["result"], "gone")
+
+    def test_confirm_only_where_chosen(self):
+        self.assertEqual([k for k, _ in self.auth(self.success, "sudo")], ["INFO", "INFO", "OK"])
+        Settings(self.dir, Config()).save(7, {**Settings(self.dir, Config()).get(7),
+                                              "confirm": []})
+        self.assertEqual(self.auth(self.success), [("OK", "ok")])
+
+    def test_cancelled_while_typing(self):
+        client = mock.Mock(uid=0, inbox=b"")
+
+        def look(*a, **k):
+            other = mock.Mock(uid=8, inbox=b"", uid_scanned=8)
+            self.daemon.scans.add(other)
+            self.daemon.op_cancel(mock.Mock(uid=7), {})
+            other.cancel.assert_not_called()          # only the user's own scans
+            client.cancel.assert_called_once()
+            client.cancelled.return_value = True
+            return self.success(notify=lambda *_: None)
+        sent = self.auth(look, "sudo", client=client)
+        self.assertNotIn("OK", [k for k, _ in sent])
+        self.assertEqual(self.read()["state"], "idle")
+        self.daemon.policy.note_failure.assert_not_called()
+
     def test_failure_and_abort(self):
         self.auth(lambda *a, **k: engine.Result("mismatch"))
         self.assertEqual(self.read()["state"], "fail")
         for error in (engine.Aborted, RuntimeError):
             self.auth(mock.Mock(side_effect=error))
             self.assertEqual(self.read()["state"], "idle")
+
+
+class Hold(unittest.TestCase):
+    """The shell keeps the daemon up while the screen is locked."""
+
+    def test_held_until_the_shell_lets_go(self):
+        d = Daemon.__new__(Daemon)
+        d.holds, d._count = set(), threading.Lock()
+        d.target = lambda *_: mock.Mock(pw_uid=7)
+        ours, theirs = socket.socketpair()
+        held = threading.Thread(target=d.op_hold, args=(Client(ours), {}))
+        held.start()
+        self.assertEqual(theirs.recv(16), b"OK\n")
+        self.assertEqual(d.holds, {7})
+        with self.assertRaises(Refuse):           # one per user, or it could pile up
+            d.op_hold(Client(socket.socketpair()[0]), {})
+        theirs.close()
+        held.join(2)
+        self.assertFalse(held.is_alive())
+        self.assertEqual(d.holds, set())
 
 
 class Configs(unittest.TestCase):
@@ -744,7 +858,8 @@ class Configs(unittest.TestCase):
                     "max_failures = 100000", 'threshold = "high"',
                     "require_attention = 0", 'uses = ["everything"]', 'gesture = ["all"]',
                     "rotate = 90", 'rotate = "45"', 'mode = "big"', 'mode = "GREY 640"',
-                    "black_level = -1", 'emitter_control = "14 6"'):
+                    "black_level = -1", 'emitter_control = "14 6"', 'confirm = ["system"]',
+                    "confirm_timeout = 600.0"):
             with self.assertRaises(ValueError, msg=bad):
                 self.load("[x]\n" + bad)
 

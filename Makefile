@@ -52,6 +52,9 @@ install: all
 	install -D -m644 data/pam-config-password $(DESTDIR)/usr/share/pam-configs/peekaboo-password
 	# an untouched (all comments) config is refreshed, an edited one is kept
 	grep -qs "^[^#[]" $(DESTDIR)/etc/peekaboo/config.toml || install -m644 data/config.toml $(DESTDIR)/etc/peekaboo/config.toml
+	# a running daemon (sudo's own face scan starts one) would keep serving the old code
+	[ -n "$(DESTDIR)" ] || [ ! -d /run/systemd/system ] || \
+	    { systemctl daemon-reload; systemctl try-restart peekaboo.service; }
 
 deb: all
 	rm -rf build/deb

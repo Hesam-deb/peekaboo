@@ -7,7 +7,8 @@ const {Gaze, STYLES, paint} = await import(`file://${root}/extension/glyphs.js`)
 
 const FPS = 25, SECONDS = 5.6, CELL = 190, COLUMNS = 4;
 const rows = Math.ceil(STYLES.length / COLUMNS);
-const effects = ['confetti', 'ripple', 'glow', 'ripple', 'confetti', 'glow', 'confetti', 'ripple'];
+const effects = ['confetti', 'ripple', 'glow', 'ripple', 'confetti', 'glow', 'confetti', 'ripple',
+    'confetti', 'glow', 'ripple', 'glow'];
 const gazes = STYLES.map(() => new Gaze());
 
 for (let n = 0; n < FPS * SECONDS; n++) {
