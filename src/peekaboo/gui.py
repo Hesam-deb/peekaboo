@@ -429,6 +429,15 @@ class SecurityPage(Page):
                 gesture=self.toggled(settings["gesture"], n, r.get_active())))
             turn.add(row)
 
+        enter = self.group("Press Enter After a Match",
+                           "Looking at the screen is not enough: press Enter, or type the "
+                           "password instead. Typing it also unlocks the keyring.")
+        for name in config.CONFIRMABLE:
+            row = Adw.SwitchRow(title=config.USES[name], active=name in settings["confirm"])
+            row.connect("notify::active", lambda r, _p, n=name: self.change(
+                confirm=self.toggled(settings["confirm"], n, r.get_active())))
+            enter.add(row)
+
         checks = self.group("Checks")
         row = Adw.SwitchRow(title="Attention", active=settings["attention"],
                             subtitle="Eyes open and facing the camera")
@@ -478,7 +487,7 @@ class AnimationPage(Page):
         g.add(button_row("Open Peekaboo Studio", "preferences-desktop-appearance-symbolic",
                          self.studio))
         about = self.group()
-        about.add(info_row("In the studio", "8 styles, celebrations, colours, size, position, "
+        about.add(info_row("In the studio", "12 styles, celebrations, colours, size, position, "
                                             "speed, captions and where it appears, with a live "
                                             "preview that follows your head."))
 

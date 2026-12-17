@@ -8,8 +8,12 @@
  * after the primary block, reports that a password was accepted, which clears
  * the lockout. Any error is PAM_AUTHINFO_UNAVAIL, so the password prompt follows.
  *
- * In a terminal the password can be typed while the camera looks: it becomes
- * PAM_AUTHTOK, which pam_unix tries first. An empty line goes to the prompt.
+ * In a terminal the password can be typed while the camera looks. The first key
+ * stops the camera, and the line becomes PAM_AUTHTOK, which pam_unix tries first.
+ * An empty line goes to the prompt.
+ *
+ * A match may have to be confirmed (the daemon sends MATCH): an empty answer
+ * confirms, anything else is taken as the password.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -41,6 +45,9 @@
 #define TRIED "peekaboo_tried"
 #define DEADLINE_MS 20000
 #define NOTE_DEADLINE_MS 3000
+#define CONFIRM_DEADLINE_MS 65000           /* the daemon gives up first */
+#define TYPING_DEADLINE_MS (5 * 60 * 1000)  /* as sudo's own prompt */
+#define GRACE_MS 300        /* an Enter this soon after the prompt was meant for before */
 
 /* Names go into a JSON string, so anything needing escapes is rejected. */
 static bool plain(const char *s)
@@ -98,26 +105,16 @@ static bool send_all(int fd, const char *buf, size_t len)
     return true;
 }
 
-/*
- * PAM_SILENT is deliberately not consulted. sudo sets it for every plain command,
- * yet the user has to know to look up and turn their head; like a password
- * prompt, that is part of authenticating. The daemon decides when to keep quiet.
- * Control characters would let text reach the terminal as escape sequences.
- */
-static void show(pam_handle_t *pamh, char *text)
-{
-    for (char *p = text; *p; p++)
-        if ((unsigned char)*p < 0x20 || *p == 0x7f)
-            *p = ' ';
-    pam_info(pamh, "%s", text);
-}
-
 /* ---- typing the password meanwhile ---------------------------------------- */
 
 struct typing {
     int tty;                    /* -1 when not in use */
     struct termios saved;
     sigset_t watched, before;
+    unsigned char line[PAM_MAX_RESP_SIZE];
+    size_t len;
+    bool started, done, overflow;
+    long ignore_until;          /* keys before this are dropped */
 };
 
 /* Only for programs that own a terminal: daemons and dialogs are left alone. */
@@ -153,14 +150,17 @@ static void typing_start(pam_handle_t *pamh, struct typing *t)
     sigaddset(&t->watched, SIGTERM);
     sigaddset(&t->watched, SIGHUP);
     sigprocmask(SIG_BLOCK, &t->watched, &t->before);
+    /* Byte by byte, so the first key can stop the camera; the line is edited here. */
     quiet = t->saved;
-    quiet.c_lflag &= ~(tcflag_t)ECHO;
-    quiet.c_lflag |= ECHONL;
+    quiet.c_lflag &= ~(tcflag_t)(ECHO | ICANON);
+    quiet.c_cc[VMIN] = 1;
+    quiet.c_cc[VTIME] = 0;
     tcsetattr(t->tty, TCSADRAIN, &quiet);
 }
 
 static void typing_stop(struct typing *t, bool flush)
 {
+    explicit_bzero(t->line, sizeof t->line);
     if (t->tty < 0)
         return;
     if (flush)                  /* half a password must not land in the shell */
@@ -182,18 +182,101 @@ static bool interrupted(const struct typing *t)
            sigismember(&pending, SIGHUP);
 }
 
-/* A line was typed: keep it as the password, unless it is empty. */
-static void typing_take(pam_handle_t *pamh, struct typing *t)
+/* One key, edited as the terminal would. One byte per read: what follows Enter
+ * stays for the program that runs next. */
+static void typing_feed(struct typing *t)
 {
-    char line[PAM_MAX_RESP_SIZE];
-    ssize_t n = read(t->tty, line, sizeof line);
+    const cc_t *cc = t->saved.c_cc;
+    unsigned char c;
 
-    if (n > 1 && line[n - 1] == '\n') {
-        line[n - 1] = '\0';
-        if (strlen(line) == (size_t)(n - 1))
-            pam_set_item(pamh, PAM_AUTHTOK, line);
+    if (read(t->tty, &c, 1) != 1) {
+        t->done = true;         /* hung up */
+        t->len = 0;
+        return;
     }
-    explicit_bzero(line, sizeof line);
+    if (now_ms() < t->ignore_until)
+        return;
+    t->started = true;
+    if (c == '\n' || c == '\r' || (c == cc[VEOF] && t->len == 0)) {
+        t->done = true;
+        if (write(t->tty, "\n", 1) < 0) {}       /* as ECHONL did */
+    } else if (c == cc[VERASE] || c == 0x7f || c == '\b') {
+        while (t->len > 0 && (t->line[--t->len] & 0xC0) == 0x80)
+            ;                   /* a whole UTF-8 character */
+    } else if (c == cc[VKILL]) {
+        t->len = 0;
+    } else if (c >= 0x20) {
+        if (t->len < sizeof t->line - 1)
+            t->line[t->len++] = c;
+        else
+            t->overflow = true;
+    }
+    explicit_bzero(&c, 1);
+}
+
+/* After the first key: the rest of the line, then it is the password unless empty. */
+static void typing_finish(pam_handle_t *pamh, struct typing *t)
+{
+    long deadline = now_ms() + TYPING_DEADLINE_MS;
+
+    while (!t->done && !interrupted(t) && now_ms() < deadline) {
+        struct pollfd p = { .fd = t->tty, .events = POLLIN };
+        int ready = poll(&p, 1, 100);
+        if (ready < 0 && errno != EINTR)
+            return;
+        if (ready > 0 && p.revents & POLLIN)
+            typing_feed(t);
+        else if (ready > 0)
+            return;
+    }
+    if (t->done && t->len > 0 && !t->overflow) {
+        t->line[t->len] = '\0';
+        pam_set_item(pamh, PAM_AUTHTOK, t->line);
+    }
+}
+
+/*
+ * Text from the daemon, made safe to show: control characters would let it reach
+ * the terminal as escape sequences.
+ *
+ * PAM_SILENT is deliberately not consulted. sudo sets it for every plain command,
+ * yet the user has to know to look up and turn their head; like a password
+ * prompt, that is part of authenticating. The daemon decides when to keep quiet.
+ */
+static char *clean(char *text)
+{
+    for (char *p = text; *p; p++)
+        if ((unsigned char)*p < 0x20 || *p == 0x7f)
+            *p = ' ';
+    return text;
+}
+
+/*
+ * A match waits for Enter in a dialog. Answers that come quicker than anybody
+ * reads were typed before the prompt; after a few, the password is asked.
+ * Returns true to confirm; a typed password is kept as PAM_AUTHTOK.
+ */
+static bool ask_confirmation(pam_handle_t *pamh, const char *question)
+{
+    for (int tries = 0; tries < 3; tries++) {
+        long asked = now_ms();
+        char *answer = NULL;
+        bool empty;
+
+        if (pam_prompt(pamh, PAM_PROMPT_ECHO_OFF, &answer, "%s", question) != PAM_SUCCESS ||
+            answer == NULL)
+            return false;
+        empty = *answer == '\0';
+        if (!empty)
+            pam_set_item(pamh, PAM_AUTHTOK, answer);
+        explicit_bzero(answer, strlen(answer));
+        free(answer);
+        if (!empty)
+            return false;
+        if (now_ms() - asked >= GRACE_MS)
+            return true;
+    }
+    return false;
 }
 
 /* Returns true once the daemon says OK. */
@@ -202,7 +285,7 @@ static bool converse(pam_handle_t *pamh, int fd, bool quiet, struct typing *typi
     char buf[1024];
     size_t used = 0;
     long deadline = now_ms() + budget;
-    bool hinted = false;
+    bool hinted = false, confirming = false;
 
     for (;;) {
         char *eol;
@@ -220,8 +303,16 @@ static bool converse(pam_handle_t *pamh, int fd, bool quiet, struct typing *typi
         if (ready < 0)
             return false;
         if (p[1].revents & POLLIN) {
-            typing_take(pamh, typing);
-            return false;
+            typing_feed(typing);
+            if (!typing->started)
+                continue;                   /* dropped: before the question */
+            if (!(confirming && typing->done && typing->len == 0))
+                return false;               /* the password: the camera stops */
+            confirming = false;
+            typing->started = typing->done = false;
+            if (!send_all(fd, "CONFIRM\n", 8))
+                return false;
+            continue;
         }
         if (p[1].revents != 0 || (ready > 0 && p[0].revents == 0))
             return false;
@@ -239,7 +330,7 @@ static bool converse(pam_handle_t *pamh, int fd, bool quiet, struct typing *typi
             size_t rest = used - (size_t)(eol + 1 - buf);
             *eol = '\0';
             if (strcmp(buf, "OK") == 0 || strncmp(buf, "OK ", 3) == 0)
-                return true;
+                return !confirming;
             if (strncmp(buf, "FAIL ", 5) == 0) {
                 char *code = buf + 5, *text = strchr(code, ' ');
                 if (text != NULL) {
@@ -248,18 +339,32 @@ static bool converse(pam_handle_t *pamh, int fd, bool quiet, struct typing *typi
                     /* Routine reasons stay quiet: the password prompt is enough. */
                     if (!quiet && strcmp(code, "not_enrolled") != 0 && strcmp(code, "denied") != 0 &&
                         strcmp(code, "lid") != 0)
-                        show(pamh, text);
+                        pam_info(pamh, "%s", clean(text));
                 }
                 return false;
             }
+            if (!quiet && (strcmp(buf, "MATCH") == 0 || strncmp(buf, "MATCH ", 6) == 0)) {
+                char *question = clean(buf[5] ? buf + 6 : "Press Enter to continue");
+                deadline = now_ms() + CONFIRM_DEADLINE_MS;
+                if (typing->tty >= 0) {
+                    pam_info(pamh, "%s, or type your password", question);
+                    tcflush(typing->tty, TCIFLUSH);
+                    typing->ignore_until = now_ms() + GRACE_MS;
+                    confirming = true;
+                } else if (ask_confirmation(pamh, question)) {
+                    if (!send_all(fd, "CONFIRM\n", 8))
+                        return false;
+                    deadline = now_ms() + NOTE_DEADLINE_MS;
+                } else {
+                    return false;
+                }
+            }
             if (!quiet && strncmp(buf, "INFO ", 5) == 0) {
                 if (typing->tty >= 0 && !hinted) {
-                    char hint[sizeof buf + 32];
-                    snprintf(hint, sizeof hint, "%s, or type your password", buf + 5);
-                    show(pamh, hint);
+                    pam_info(pamh, "%s, or type your password", clean(buf + 5));
                     hinted = true;
                 } else {
-                    show(pamh, buf + 5);
+                    pam_info(pamh, "%s", clean(buf + 5));
                 }
             }
             memmove(buf, eol + 1, rest + 1);
@@ -306,7 +411,9 @@ static int request(pam_handle_t *pamh, bool quiet, const char *op, long budget)
     if (!quiet)
         typing_start(pamh, &typing);
     ok = send_all(fd, line, (size_t)len) && converse(pamh, fd, quiet, &typing, budget);
-    close(fd);
+    close(fd);          /* before the rest of the line: the camera stops now */
+    if (!ok && typing.started)
+        typing_finish(pamh, &typing);
     typing_stop(&typing, ok);
     return ok ? PAM_SUCCESS : PAM_AUTHINFO_UNAVAIL;
 }

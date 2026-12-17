@@ -39,6 +39,7 @@ MESSAGES = {
     "gesture": "Head movement not seen",
     "unclear": "Could not see your face clearly",
     "timeout": "Timed out",
+    "gone": "Face no longer in view",
 }
 COUNTED = {"mismatch", "spoof"}   # outcomes that count towards lockout
 
@@ -198,6 +199,35 @@ def authenticate(observations: Iterable[Observation | None], vision, gallery: Ga
     if no_response > seen / 2 and no_response >= 3:
         return finish("spoof")
     return finish("unclear" if unclear else "timeout")
+
+
+# Enter only counts if the matched face was in view this recently.
+STILL_THERE = 1.5
+
+
+def confirm(observations: Iterable[Observation | None], vision, gallery: Gallery,
+            cfg: Config, *, confirmed: Callable[[], bool], cancelled: Cancelled = lambda: False,
+            clock: Callable[[], float] = time.monotonic) -> str:
+    """After a match, wait for the key press while the same face stays in view.
+
+    Returns "ok", "gone" (Enter came, the face had left) or "timeout".
+    """
+    start = seen = clock()
+    for obs in observations:
+        if cancelled():
+            raise Aborted
+        now = clock()
+        if confirmed():
+            return "ok" if now - seen <= STILL_THERE else "gone"
+        if now - start > cfg.confirm_timeout:
+            return "timeout"
+        if obs is None:
+            continue
+        face, _ = vision.analyse(obs.image, obs.lit)
+        if face is not None and not face.problem and \
+                gallery.match(face.embedding)[0] >= cfg.threshold:
+            seen = now
+    return "timeout"
 
 
 SECTORS = 8

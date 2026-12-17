@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 static const char *password;
 static int conv(int n, const struct pam_message **m, struct pam_response **r, void *d)
 {
@@ -10,7 +11,10 @@ static int conv(int n, const struct pam_message **m, struct pam_response **r, vo
     *r = calloc((size_t)n, sizeof **r);
     for (int i = 0; i < n; i++) {
         if (m[i]->msg_style == PAM_PROMPT_ECHO_OFF) {
-            printf("PROMPT\n");
+            printf("PROMPT %s\n", m[i]->msg);
+            fflush(stdout);
+            if (getenv("HARNESS_DELAY_MS"))         /* somebody reading the question */
+                usleep((useconds_t)atoi(getenv("HARNESS_DELAY_MS")) * 1000);
             (*r)[i].resp = strdup(password);
         } else
             printf("MSG %s\n", m[i]->msg);

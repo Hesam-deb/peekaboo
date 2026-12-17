@@ -5,7 +5,7 @@ Infrared face unlock for the lock screen, login, <code>sudo</code> and system pr
 
 <p align="center"><a href="https://hesam-deb.github.io/peekaboo/">Website</a> · <a href="persian.md">فارسی</a></p>
 
-<p align="center"><img src="docs/animations.gif" width="760" alt="Eight animation styles following a head and celebrating"></p>
+<p align="center"><img src="docs/animations.gif" width="760" alt="Twelve animation styles following a head and celebrating"></p>
 
 Peekaboo uses the infrared camera that Windows Hello laptops have. It recognises you only by
 light that its own flickering emitter sent out and got back, so it works in the dark and is
@@ -17,12 +17,14 @@ blind to faces on screens. A little friend on your screen looks back at you whil
 * **Everywhere, or only where you want.** Lock screen, login screen, terminal, system prompts.
 * **A head turn for what matters.** `sudo` and system prompts ask for a small turn of the head:
   proof that you are not a picture, and that you mean it.
-* **It follows you.** Eight animations mirror how you turn your head and when you blink. A
+* **Press Enter to unlock.** On the lock and login screens a match waits for Enter, so a glance
+  at the laptop never opens it. Type your password there instead to unlock the keyring too.
+* **It follows you.** Twelve animations mirror how you turn your head and when you blink. A
   studio with a live preview makes them yours.
 * **Nothing to steal.** No pictures are kept, only numbers, encrypted with a key sealed to the
   TPM, behind a sandboxed service.
-* **Falls back to your password**, always. In a terminal you can simply type it while the
-  camera looks.
+* **Falls back to your password**, always. Start typing it while the camera looks: on the lock
+  screen and in a terminal the first key stops the camera.
 
 ![The app](docs/app.png)
 
@@ -33,7 +35,7 @@ newer**. Animations need GNOME 48 to 50 (tested on 50).
 
 Download the `.deb` from [Releases](https://github.com/Hesam-deb/peekaboo/releases):
 
-    sudo apt install ./peekaboo_1.1.0_amd64.deb      # or arm64
+    sudo apt install ./peekaboo_1.2.0_amd64.deb      # or arm64
 
 or build it:
 
@@ -79,6 +81,7 @@ has been tried on a running system yet; reports are welcome.
 | `peekaboo test` | try it, with scores |
 | `peekaboo use lock shell` | use it only there; also `login`, `system`, `all`, `none` |
 | `peekaboo set head-turn shell system` | where to ask for a head turn |
+| `peekaboo set confirm lock login` | where a match waits for Enter (`shell` too; `none`) |
 | `peekaboo set level high` | `standard`, `high` or `maximum` strictness |
 | `peekaboo set attention off` | do not require open eyes |
 | `peekaboo cameras --probe` | what was found, and why |
@@ -92,8 +95,8 @@ for everyone in `/etc/peekaboo/config.toml`.
 
 ![Peekaboo Studio](docs/studio.png)
 
-Peekaboo, Buddy, Mesh, Iris, Padlock, Radar, Orbit and Ring; four celebrations; colours or
-your system accent; size, position, speed, backdrop, captions and greeting; on the lock screen,
+Peekaboo, Buddy, Mesh, Iris, Padlock, Radar, Orbit, Ring, Ghost, Shutter, Jelly and Pixel;
+four celebrations; colours or your system accent; size, position, speed, backdrop, captions and greeting; on the lock screen,
 in system prompts, for the terminal, or any of them.
 
 The service reports which way your head points, where it is in the picture and whether your
@@ -156,8 +159,8 @@ Read this before relying on it.
   **No spoofing with physical artefacts has been tested.**
 * Identical twins and close relatives may match.
 * A face cannot unlock the GNOME keyring. After a boot you type your password anyway, but
-  logging out and back in with your face leaves the keyring locked. `peekaboo use lock shell
-  system` avoids it.
+  logging out and back in with your face leaves the keyring locked. Type the password at
+  "Press Enter to unlock" instead, or `peekaboo use lock shell system` to leave login out.
 * Root can do anything, including read templates while the key is loaded. The TPM key is not
   bound to PCRs (firmware updates would erase your face): it protects a copied disk, not a
   laptop that someone else boots.

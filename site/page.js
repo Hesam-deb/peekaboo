@@ -5,7 +5,8 @@ const $ = id => document.getElementById(id);
 const still = matchMedia('(prefers-reduced-motion: reduce)');
 const gaze = new Gaze();
 const hero = $('friend');
-const EFFECTS = {peekaboo: 'confetti', orbit: 'confetti', iris: 'glow', mesh: 'glow'};
+const EFFECTS = {peekaboo: 'confetti', orbit: 'confetti', iris: 'glow', mesh: 'glow',
+    ghost: 'confetti', shutter: 'glow', pixel: 'glow'};
 
 let style = 'peekaboo', state = 'scanning', since = 0, born = 0, turning = null;
 let pointer = null, pointedAt = -10;

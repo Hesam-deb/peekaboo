@@ -8,7 +8,7 @@ import threading
 import time
 from pathlib import Path
 
-from .config import LEVELS, USES, Config
+from .config import CONFIRMABLE, LEVELS, USES, Config
 
 DISPLAY_MANAGERS = {"gdm-password", "lightdm", "sddm"}
 LOCKERS = {"kde", "swaylock", "hyprlock", "i3lock", "xscreensaver", "gnome-screensaver",
@@ -46,6 +46,7 @@ class Settings:
 
     def _defaults(self) -> dict:
         return {"uses": list(USES), "gesture": list(self.cfg.gesture),
+                "confirm": list(self.cfg.confirm),
                 "attention": self.cfg.require_attention, "level": "standard"}
 
     def get(self, uid: int) -> dict:
@@ -71,6 +72,11 @@ class Settings:
                         isinstance(u, str) and u in USES for u in value):
                     raise ValueError(f"{key} must be among {', '.join(USES)}")
                 clean[key] = [u for u in USES if u in value]
+            elif key == "confirm":
+                if not isinstance(value, list) or not all(
+                        isinstance(u, str) and u in CONFIRMABLE for u in value):
+                    raise ValueError(f"confirm must be among {', '.join(CONFIRMABLE)}")
+                clean[key] = [u for u in CONFIRMABLE if u in value]
             elif key == "attention":
                 if type(value) is not bool:
                     raise ValueError(f"{key} must be true or false")
@@ -88,6 +94,7 @@ class Settings:
         """Whether a change makes anything easier to get past."""
         return bool(set(new["uses"]) - set(old["uses"])
                     or set(old["gesture"]) - set(new["gesture"])
+                    or set(old["confirm"]) - set(new["confirm"])
                     or old["attention"] and not new["attention"]
                     or LEVELS[new["level"]] < LEVELS[old["level"]])
 

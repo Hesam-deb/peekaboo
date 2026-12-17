@@ -33,6 +33,9 @@ USES = {
     "system": "System prompts",
 }
 
+# Uses where a match can wait for Enter. Polkit dialogs ignore an empty answer.
+CONFIRMABLE = ("lock", "login", "shell")
+
 # Added to the configured threshold. Users can tighten matching, never loosen it.
 LEVELS = {"standard": 0.0, "high": 0.06, "maximum": 0.12}
 
@@ -69,6 +72,8 @@ class Config:
     gesture_threshold: float = 0.18
     gesture_timeout: float = 8.0
     messages: bool = True          # progress messages in terminals and dialogs
+    confirm: list[str] = field(default_factory=lambda: ["lock", "login"])  # Enter after a match
+    confirm_timeout: float = 10.0
     # policy
     max_failures: int = 5
     password_after_boot: bool = True
@@ -105,6 +110,10 @@ class Config:
         """A typo must not silently turn authentication into a formality."""
         if not set(self.uses) <= set(USES) or not set(self.gesture) <= set(USES):
             raise ValueError(f"uses and gesture must be among {', '.join(USES)}")
+        if not set(self.confirm) <= set(CONFIRMABLE):
+            raise ValueError(f"confirm must be among {', '.join(CONFIRMABLE)}")
+        if not 2.0 <= self.confirm_timeout <= 60.0:
+            raise ValueError("confirm_timeout must be between 2 and 60 seconds")
         if not 0.4 <= self.threshold <= 0.95:
             raise ValueError("threshold must be between 0.4 and 0.95")
         if self.min_frames < 2:
